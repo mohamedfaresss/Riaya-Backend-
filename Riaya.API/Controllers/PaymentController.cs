@@ -29,9 +29,16 @@ public class PaymentController : ControllerBase
 
     [HttpPost("callback")]
     [AllowAnonymous]
-    public async Task<IActionResult> Callback([FromBody] PaymobCallbackDto callback)
+    public async Task<IActionResult> Callback([FromBody] PaymobCallbackDto callback, [FromQuery] string? hmac)
     {
-        await _service.HandleCallbackAsync(callback);
+        // Paymob sends the signature as a query string parameter; the body is not trusted on its own.
+        var signature = string.IsNullOrWhiteSpace(hmac) ? callback.Obj?.Hmac : hmac;
+
+        var handled = await _service.HandleCallbackAsync(callback, signature);
+
+        if (!handled)
+            return Unauthorized();
+
         return Ok();
     }
 }

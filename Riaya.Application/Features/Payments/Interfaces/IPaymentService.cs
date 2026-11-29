@@ -9,6 +9,6 @@ namespace Riaya.Application.Features.Payments.Interfaces
     public interface IPaymentService
     {
         Task<InitiatePaymentResponse> InitiatePaymentAsync(Guid userId, Guid clinicId, InitiatePaymentRequest request);
-        Task<bool> HandleCallbackAsync(PaymobCallbackDto callback);
+        Task<bool> HandleCallbackAsync(PaymobCallbackDto callback, string? hmac);
     }
 }
