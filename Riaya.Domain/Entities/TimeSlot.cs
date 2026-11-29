@@ -16,7 +16,7 @@ namespace Riaya.Domain.Entities
         public Clinic Clinic { get; set; } = null!;
         public Doctor Doctor { get; set; } = null!;
 
-        public Booking? Booking { get; set; }
+        public ICollection<Booking> Bookings { get; set; } = new List<Booking>();
         public bool IsDeleted { get; set; } = false;
         public DateTime? DeletedAtUtc { get; set; }
         public decimal Price { get; set; } = 100; // default سعر الكشف

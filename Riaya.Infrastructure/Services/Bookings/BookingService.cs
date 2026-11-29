@@ -25,13 +25,18 @@ public class BookingService : IBookingService
             throw new NotFoundException("Patient not found");
 
         var slot = await _context.TimeSlots
-            .Include(t => t.Booking)
             .FirstOrDefaultAsync(t => t.Id == request.TimeSlotId && t.ClinicId == clinicId);
 
         if (slot == null)
             throw new NotFoundException("TimeSlot not found");
 
-        if (slot.Booking != null)
+        if (slot.StartAtUtc <= DateTime.UtcNow)
+            throw new ConflictException("This time slot is in the past");
+
+        var slotTaken = await _context.Bookings
+            .AnyAsync(b => b.TimeSlotId == slot.Id && b.Status != Riaya.Domain.Enums.BookingStatus.Cancelled);
+
+        if (slotTaken)
             throw new ConflictException("This slot is already booked");
 
         var booking = new Booking
