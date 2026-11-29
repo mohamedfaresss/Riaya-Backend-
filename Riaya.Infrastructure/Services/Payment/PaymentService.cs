@@ -1,6 +1,5 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
-using Microsoft.IdentityModel.Clients.ActiveDirectory;
 using Riaya.Application.Features.Bookings.DTOs;
 using Riaya.Application.Features.Payments.DTOs;
 using Riaya.Application.Features.Payments.Interfaces;
@@ -8,6 +7,7 @@ using Riaya.Domain.Entities;
 using Riaya.Domain.Enums;
 using Riaya.Domain.Exceptions;
 using Riaya.Persistence.Context;
+using System.Globalization;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -49,21 +49,40 @@ public class PaymentService : IPaymentService
 
         // 2. Get slot
         var slot = await _context.TimeSlots
-            .Include(t => t.Booking)
             .FirstOrDefaultAsync(t => t.Id == request.TimeSlotId && t.ClinicId == clinicId)
             ?? throw new NotFoundException("TimeSlot not found");
 
-        if (slot.Booking != null)
+        if (slot.StartAtUtc <= DateTime.UtcNow)
+            throw new ConflictException("This time slot is in the past");
+
+        var slotTaken = await _context.Bookings
+            .AnyAsync(b => b.TimeSlotId == slot.Id && b.Status != BookingStatus.Cancelled);
+
+        if (slotTaken)
             throw new ConflictException("This slot is already booked");
 
-        // 3. Get Paymob auth token
+        // 3. Save the payment first, so we own the id we send to Paymob as merchant_order_id
+        var payment = new Payment
+        {
+            PatientId = patient.Id,
+            TimeSlotId = slot.Id,
+            ClinicId = clinicId,
+            Reason = request.Reason,
+            Amount = slot.Price,
+            Status = PaymentStatus.Pending
+        };
+
+        _context.Payments.Add(payment);
+        await _context.SaveChangesAsync();
+
+        // 4. Get Paymob auth token
         var authToken = await GetAuthTokenAsync();
 
-        // 4. Create Paymob order
+        // 5. Create Paymob order (merchant_order_id = our payment id, so the callback can find it)
         var amountCents = (int)(slot.Price * 100);
-        var paymobOrderId = await CreatePaymobOrderAsync(authToken, amountCents, patient.Id);
+        var paymobOrderId = await CreatePaymobOrderAsync(authToken, amountCents, payment.Id);
 
-        // 5. Get payment key
+        // 6. Get payment key
         var paymentKey = await GetPaymentKeyAsync(
             authToken,
             amountCents,
@@ -73,20 +92,8 @@ public class PaymentService : IPaymentService
             patient.User.Email
         );
 
-        // 6. Save Payment record
-        var payment = new Payment
-        {
-            PatientId = patient.Id,
-            TimeSlotId = slot.Id,
-            ClinicId = clinicId,
-            Reason = request.Reason,
-            Amount = slot.Price,
-            PaymobOrderId = paymobOrderId.ToString(),
-            PaymobPaymentKey = paymentKey,
-            Status = PaymentStatus.Pending
-        };
-
-        _context.Payments.Add(payment);
+        payment.PaymobOrderId = paymobOrderId.ToString();
+        payment.PaymobPaymentKey = paymentKey;
         await _context.SaveChangesAsync();
 
         return new InitiatePaymentResponse
@@ -100,36 +107,49 @@ public class PaymentService : IPaymentService
     // ═══════════════════════════════════════════════════
     // STEP 2 — Handle Paymob Callback (Webhook)
     // ═══════════════════════════════════════════════════
-    public async Task<bool> HandleCallbackAsync(PaymobCallbackDto callback)
+    public async Task<bool> HandleCallbackAsync(PaymobCallbackDto callback, string? hmac)
     {
-        if (callback.Type != "TRANSACTION" || callback.Obj == null)
+        if (callback?.Obj == null)
+            return false;
+
+        // 1. Signature first. Nothing in the payload is trusted before this check.
+        if (!VerifyHmac(hmac, callback.Obj))
+            return false;
+
+        if (callback.Type != "TRANSACTION")
             return false;
 
         if (!callback.Obj.Success)
             return false;
 
-        // Find payment by Paymob order ID
-        var merchantOrderId = callback.Obj.Order?.MerchantOrderId;
-        if (string.IsNullOrEmpty(merchantOrderId))
+        if (!Guid.TryParse(callback.Obj.Order?.MerchantOrderId, out var paymentId))
             return false;
 
         var payment = await _context.Payments
-            .Include(p => p.TimeSlot)
-                .ThenInclude(t => t.Booking)
-            .FirstOrDefaultAsync(p => p.Id == Guid.Parse(merchantOrderId));
+            .FirstOrDefaultAsync(p => p.Id == paymentId);
 
         if (payment == null || payment.Status == PaymentStatus.Success)
             return false;
 
-        // Verify slot still available
-        if (payment.TimeSlot.Booking != null)
+        // 2. The amount must be the one we asked for.
+        if (callback.Obj.AmountCents != (int)(payment.Amount * 100))
         {
             payment.Status = PaymentStatus.Failed;
             await _context.SaveChangesAsync();
             return false;
         }
 
-        // Create booking
+        // 3. The slot must still be free (someone else may have booked it meanwhile).
+        var slotTaken = await _context.Bookings
+            .AnyAsync(b => b.TimeSlotId == payment.TimeSlotId && b.Status != BookingStatus.Cancelled);
+
+        if (slotTaken)
+        {
+            payment.Status = PaymentStatus.Failed;
+            await _context.SaveChangesAsync();
+            return false;
+        }
+
         var booking = new Booking
         {
             PatientId = payment.PatientId,
@@ -142,7 +162,6 @@ public class PaymentService : IPaymentService
 
         _context.Bookings.Add(booking);
 
-        // Update payment
         payment.Status = PaymentStatus.Success;
         payment.BookingId = booking.Id;
 
@@ -223,21 +242,63 @@ public class PaymentService : IPaymentService
     // ═══════════════════════════════════════════════════
     // HMAC Verification
     // ═══════════════════════════════════════════════════
-    public bool VerifyHmac(string receivedHmac, Dictionary<string, string> data)
+    /// <summary>
+    /// Paymob signs the transaction fields in a fixed order with HMAC-SHA512.
+    /// Any mismatch means the request did not come from Paymob.
+    /// </summary>
+    public bool VerifyHmac(string? receivedHmac, PaymobTransactionObj obj)
     {
-        var keys = new[]
+        if (string.IsNullOrWhiteSpace(receivedHmac))
+            return false;
+
+        if (string.IsNullOrWhiteSpace(HmacSecret))
+            return false;
+
+        static string Value(object? value) => value switch
         {
-            "amount_cents", "created_at", "currency", "error_occured",
-            "has_parent_transaction", "id", "integration_id", "is_3d_secure",
-            "is_auth", "is_capture", "is_refunded", "is_standalone_payment",
-            "is_voided", "order", "owner", "pending", "source_data.pan",
-            "source_data.sub_type", "source_data.type", "success"
+            null => string.Empty,
+            bool b => b ? "true" : "false",
+            JsonElement e => e.ValueKind == JsonValueKind.String ? e.GetString() ?? string.Empty : e.ToString(),
+            IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+            _ => value.ToString() ?? string.Empty
         };
 
-        var message = string.Concat(keys.Select(k => data.TryGetValue(k, out var v) ? v : ""));
+        var message = string.Concat(
+            Value(obj.AmountCents),
+            Value(obj.CreatedAt),
+            Value(obj.Currency),
+            Value(obj.ErrorOccured),
+            Value(obj.HasParentTransaction),
+            Value(obj.Id),
+            Value(obj.IntegrationId),
+            Value(obj.Is3DSecure),
+            Value(obj.IsAuth),
+            Value(obj.IsCapture),
+            Value(obj.IsRefunded),
+            Value(obj.IsStandalonePayment),
+            Value(obj.IsVoided),
+            Value(obj.Order?.Id),
+            Value(obj.Owner),
+            Value(obj.Pending),
+            Value(obj.SourceData?.Pan),
+            Value(obj.SourceData?.SubType),
+            Value(obj.SourceData?.Type),
+            Value(obj.Success));
+
         using var hmac = new HMACSHA512(Encoding.UTF8.GetBytes(HmacSecret));
-        var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
-        var computed = BitConverter.ToString(hash).Replace("-", "").ToLower();
-        return computed == receivedHmac.ToLower();
+        var computed = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
+
+        byte[] received;
+        try
+        {
+            received = Convert.FromHexString(receivedHmac.Trim());
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        return received.Length == computed.Length &&
+               CryptographicOperations.FixedTimeEquals(computed, received);
     }
 }
