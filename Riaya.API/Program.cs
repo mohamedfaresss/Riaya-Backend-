@@ -113,6 +113,9 @@ builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IScheduleService, ScheduleService>();
 builder.Services.AddScoped<IPaymentService, PaymentService>();
 
+// Keeps the next two weeks of bookable slots in place for every doctor.
+builder.Services.AddHostedService<Riaya.API.HostedServices.SlotGenerationBackgroundService>();
+
 // ================== Build ==================
 var app = builder.Build();
 
