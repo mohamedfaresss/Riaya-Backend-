@@ -3,6 +3,7 @@ using Riaya.Application.Features.Doctors.DTOs;
 using Riaya.Application.Features.Doctors.Interfaces;
 using Riaya.Application.Features.TimeSlots.DTOs;
 using Riaya.Domain.Entities;
+using Riaya.Domain.Enums;
 using Riaya.Domain.Exceptions;
 using Riaya.Persistence.Context;
 
@@ -91,7 +92,7 @@ public class DoctorService : IDoctorService
                Specialization = d.Specialty,
                University = d.University,
                YearsOfExperience = d.YearsOfExperience,
-               IsAvailable = d.TimeSlots.Any(ts => ts.Booking == null && ts.StartAtUtc > now),
+               IsAvailable = d.TimeSlots.Any(ts => ts.StartAtUtc > now && !ts.Bookings.Any(b => b.Status != BookingStatus.Cancelled)),
                ProfileImageUrl = d.ProfileImageUrl,
                ConsultationFee = d.ConsultationFee  
            })
@@ -115,7 +116,7 @@ public class DoctorService : IDoctorService
                 StartTime = TimeOnly.FromDateTime(t.StartAtUtc).ToString("HH:mm"),
                 EndTime = TimeOnly.FromDateTime(t.EndAtUtc).ToString("HH:mm"),
                 Date = DateOnly.FromDateTime(t.StartAtUtc).ToString("yyyy-MM-dd"),
-                IsBooked = t.Booking != null
+                IsBooked = t.Bookings.Any(b => b.Status != BookingStatus.Cancelled)
             })
             .ToListAsync();
     }
@@ -129,13 +130,15 @@ public class DoctorService : IDoctorService
             throw new NotFoundException("Doctor not found");
 
         var slot = await _context.TimeSlots
-            .Include(t => t.Booking)
             .FirstOrDefaultAsync(t => t.Id == slotId && t.DoctorId == doctor.Id);
 
         if (slot == null)
             throw new NotFoundException("TimeSlot not found");
 
-        if (slot.Booking != null)
+        var slotTaken = await _context.Bookings
+            .AnyAsync(b => b.TimeSlotId == slot.Id && b.Status != BookingStatus.Cancelled);
+
+        if (slotTaken)
             throw new ConflictException("Cannot delete a booked slot");
 
         _context.TimeSlots.Remove(slot);

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Riaya.Application.Features.TimeSlots.DTOs;
 using Riaya.Application.Features.TimeSlots.Interfaces;
 using Riaya.Domain.Entities;
+using Riaya.Domain.Enums;
 using Riaya.Domain.Exceptions;
 using Riaya.Persistence.Context;
 
@@ -52,8 +53,13 @@ public class TimeSlotService : ITimeSlotService
 
     public async Task<List<TimeSlotDto>> GetAvailableSlotsAsync(Guid doctorId)
     {
+        var now = DateTime.UtcNow;
+
         return await _context.TimeSlots
-            .Where(t => t.DoctorId == doctorId)
+            .AsNoTracking()
+            .Where(t => t.DoctorId == doctorId
+                        && t.StartAtUtc > now
+                        && !t.Bookings.Any(b => b.Status != BookingStatus.Cancelled))
             .OrderBy(t => t.StartAtUtc)
             .Select(t => new TimeSlotDto
             {
@@ -61,7 +67,7 @@ public class TimeSlotService : ITimeSlotService
                 StartTime = TimeOnly.FromDateTime(t.StartAtUtc).ToString("HH:mm"),
                 EndTime = TimeOnly.FromDateTime(t.EndAtUtc).ToString("HH:mm"),
                 Date = DateOnly.FromDateTime(t.StartAtUtc).ToString("yyyy-MM-dd"),
-                IsBooked = t.Booking != null
+                IsBooked = false
             })
             .ToListAsync();
     }

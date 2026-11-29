@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using System;
 using System.Collections.Generic;
@@ -21,9 +21,15 @@ namespace Riaya.Persistence.Configurations
                 .OnDelete(DeleteBehavior.NoAction);
 
             builder.HasOne(b => b.TimeSlot)
-                .WithOne(t => t.Booking)
-                .HasForeignKey<Booking>(b => b.TimeSlotId)
+                .WithMany(t => t.Bookings)
+                .HasForeignKey(b => b.TimeSlotId)
                 .OnDelete(DeleteBehavior.NoAction);
+
+            // A slot can carry many bookings over time, but only one that is not cancelled.
+            // Status: Pending = 1, Confirmed = 2, Cancelled = 3, Completed = 4
+            builder.HasIndex(b => b.TimeSlotId)
+                .IsUnique()
+                .HasFilter("[Status] <> 3");
         }
     }
 }

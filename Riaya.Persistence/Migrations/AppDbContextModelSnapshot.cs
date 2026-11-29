@@ -65,7 +65,8 @@ namespace Riaya.Persistence.Migrations
                     b.HasIndex("PatientId");
 
                     b.HasIndex("TimeSlotId")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("[Status] <> 3");
 
                     b.ToTable("Bookings");
                 });
@@ -404,8 +405,8 @@ namespace Riaya.Persistence.Migrations
                         .IsRequired();
 
                     b.HasOne("Riaya.Domain.Entities.TimeSlot", "TimeSlot")
-                        .WithOne("Booking")
-                        .HasForeignKey("Booking", "TimeSlotId")
+                        .WithMany("Bookings")
+                        .HasForeignKey("TimeSlotId")
                         .OnDelete(DeleteBehavior.NoAction)
                         .IsRequired();
 
@@ -563,7 +564,7 @@ namespace Riaya.Persistence.Migrations
 
             modelBuilder.Entity("Riaya.Domain.Entities.TimeSlot", b =>
                 {
-                    b.Navigation("Booking");
+                    b.Navigation("Bookings");
                 });
 
             modelBuilder.Entity("User", b =>
